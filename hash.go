@@ -9,6 +9,7 @@ import (
 	"hash"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 )
@@ -32,7 +33,7 @@ func (r results) Less(i, j int) bool { return r[i].f < r[j].f }
 type hashr func() hash.Hash
 
 // hsh figures out which hash algo to use, and distributes the work of hashing
-func hsh(files []string, verbose bool) chan result {
+func hsh(files []string, verbose, recursive bool) chan result {
 	var h hashr
 	switch *algo {
 	case "sha1", "1":
@@ -70,6 +71,10 @@ func hsh(files []string, verbose bool) chan result {
 	jobs := make(chan checksum)
 	go func() {
 		for _, name := range files {
+			if recursive {
+				walkFiles(name, jobs)
+				continue
+			}
 			jobs <- checksum{filename: name}
 		}
 		close(jobs)
@@ -95,12 +100,52 @@ func hsh(files []string, verbose bool) chan result {
 	return o
 }
 
+// walkFiles queues regular files without following symlinks. Report walk
+// errors as jobs so other entries and later arguments can still be hashed.
+func walkFiles(name string, jobs chan<- checksum) {
+	root, pattern := name, ""
+	// A trailing separator or /. can make Lstat follow the final symlink.
+	if dir, base := filepath.Split(name); dir != "" && (base == "" || base == ".") {
+		root = filepath.Clean(dir)
+	}
+
+	// A shell may pass a recursive pattern such as **/*.go unexpanded.
+	if dir := filepath.Dir(root); filepath.Base(dir) == "**" {
+		root, pattern = filepath.Dir(dir), filepath.Base(root)
+		if _, err := filepath.Match(pattern, ""); err != nil {
+			jobs <- checksum{err: fmt.Errorf("%s: %v", name, err)}
+			return
+		}
+	}
+
+	filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			jobs <- checksum{err: err}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		if pattern != "" {
+			if matched, _ := filepath.Match(pattern, d.Name()); !matched {
+				return nil
+			}
+		}
+		jobs <- checksum{filename: path}
+		return nil
+	})
+}
+
 // compute is the checksumming workhorse
 func compute(h hashr, jobs chan checksum, verbose bool) chan result {
 	hsh := h()
 	r := make(chan result)
 	go func() {
 		for job := range jobs {
+			if job.err != nil {
+				r <- result{err: job.err}
+				continue
+			}
 			f, err := os.Open(job.filename)
 			if err != nil {
 				r <- result{err: err}
